@@ -18,6 +18,8 @@ public sealed class ProtocolFrameReader
         await ReadExactlyAsync(_stream, header, cancellationToken).ConfigureAwait(false);
 
         var payloadSize = BinaryPrimitives.ReadInt32BigEndian(header);
+        var binary = payloadSize is > 0x44000000 and <= 0x44004000;
+        if (binary) payloadSize &= 0xffff;
         if (payloadSize <= 0 || payloadSize > ProtocolConstants.MaxJsonMessageSize)
         {
             throw new ProtocolException("Invalid frame length.");
@@ -25,7 +27,15 @@ public sealed class ProtocolFrameReader
 
         var payload = new byte[payloadSize];
         await ReadExactlyAsync(_stream, payload, cancellationToken).ConfigureAwait(false);
-        return ProtocolSerializer.Deserialize(Encoding.UTF8.GetString(payload));
+        var message = ProtocolSerializer.Deserialize(Encoding.UTF8.GetString(payload));
+        if (!binary) return message;
+        if (message.Type != ProtocolMessageTypes.FileChunk) throw new ProtocolException("Invalid binary type.");
+        await ReadExactlyAsync(_stream, header, cancellationToken).ConfigureAwait(false);
+        var length = BinaryPrimitives.ReadInt32BigEndian(header);
+        if (length is < 1 or > 65536) throw new ProtocolException("Invalid binary length.");
+        var chunk = new byte[length];
+        await ReadExactlyAsync(_stream, chunk, cancellationToken).ConfigureAwait(false);
+        return message with { BinaryChunk = chunk };
     }
 
     public static async Task ReadExactlyAsync(Stream stream, byte[] buffer, CancellationToken cancellationToken)

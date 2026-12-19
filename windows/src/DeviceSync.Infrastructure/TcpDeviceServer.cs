@@ -23,6 +23,7 @@ public sealed class TcpDeviceServer : IDeviceServer, IAsyncDisposable
     private readonly FeatureMessageTransport? _featureMessageTransport;
     private readonly TransportSessionCoordinator? _sessionCoordinator;
     private readonly object _gate = new();
+    private readonly SemaphoreSlim _handshakes = new(16, 16);
     private TcpListener? _listener;
     private CancellationTokenSource? _serverCts;
     private Task? _acceptLoop;
@@ -141,6 +142,8 @@ public sealed class TcpDeviceServer : IDeviceServer, IAsyncDisposable
                 break;
             }
 
+            try { client.NoDelay = true; }
+            catch (SocketException) { client.Dispose(); continue; }
             _logger.LogInformation("TCP_CLIENT_ACCEPTED remote={Endpoint}", client.Client.RemoteEndPoint?.ToString() ?? "unknown");
             _ = HandleClientAsync(client, cancellationToken);
         }
@@ -151,25 +154,36 @@ public sealed class TcpDeviceServer : IDeviceServer, IAsyncDisposable
         Stream? transportStream = null;
         if (_tlsCertificateProvider is not null)
         {
+            if (!_handshakes.Wait(0))
+            {
+                client.Dispose();
+                return;
+            }
             try
             {
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(serverCancellationToken);
+                timeout.CancelAfter(TimeSpan.FromSeconds(10));
                 var sslStream = new SslStream(client.GetStream(), leaveInnerStreamOpen: false);
-                var certificate = await _tlsCertificateProvider.GetServerCertificateAsync(serverCancellationToken).ConfigureAwait(false);
+                var certificate = await _tlsCertificateProvider.GetServerCertificateAsync(timeout.Token).ConfigureAwait(false);
                 await sslStream.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
                 {
                     ServerCertificate = certificate,
                     ClientCertificateRequired = false,
                     EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
                     CertificateRevocationCheckMode = System.Security.Cryptography.X509Certificates.X509RevocationMode.NoCheck,
-                }, serverCancellationToken).ConfigureAwait(false);
+                }, timeout.Token).ConfigureAwait(false);
                 transportStream = sslStream;
                 _logger.LogInformation("TLS_SESSION_ESTABLISHED protocol={Protocol}", sslStream.SslProtocol);
             }
-            catch (Exception error) when (error is AuthenticationException or IOException)
+            catch (Exception error)
             {
                 _logger.LogWarning(error, "TLS_HANDSHAKE_FAILED");
                 client.Dispose();
                 return;
+            }
+            finally
+            {
+                _handshakes.Release();
             }
         }
 

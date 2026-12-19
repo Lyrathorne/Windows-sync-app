@@ -193,7 +193,7 @@
                     <ItemsControl.ItemTemplate>
                         <DataTemplate>
                             <StackPanel>
-                                <TextBlock Text="{Binding RelativePath}" TextTrimming="CharacterEllipsis" />
+                                <TextBlock Text="{Binding Label}" TextWrapping="Wrap" />
                                 <ComboBox ItemsSource="{Binding Options}" SelectedItem="{Binding Resolution}" />
                             </StackPanel>
                         </DataTemplate>

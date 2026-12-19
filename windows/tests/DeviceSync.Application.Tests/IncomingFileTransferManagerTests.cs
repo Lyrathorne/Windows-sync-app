@@ -312,6 +312,12 @@ public sealed class IncomingFileTransferManagerTests
             var decision = new DirectoryDecisionService(root);
             var first = new IncomingFileTransferManager(storage, decision, checkpointStore: checkpoints);
             await first.HandleOfferAsync(SenderDeviceId, offer, resumable: true);
+            var busy = await first.HandleResumeRequestAsync(SenderDeviceId, new FileResumeRequestPayload
+            {
+                TransferId = Guid.NewGuid().ToString(), FileName = offer.FileName,
+                SizeBytes = offer.SizeBytes, Sha256 = offer.Sha256, ChunkSize = offer.ChunkSize,
+            });
+            Assert.Equal("busy", ProtocolSerializer.DecodePayload<FileRejectPayload>(busy.Payload).Code);
             var firstChunk = bytes[..IncomingFileTransferManager.RequiredChunkSize];
 
             var acknowledgement = await first.HandleChunkAsync(SenderDeviceId, new FileChunkPayload
@@ -325,6 +331,10 @@ public sealed class IncomingFileTransferManagerTests
             Assert.Equal(ProtocolMessageTypes.FileChunkReceived, acknowledgement!.Type);
             await first.HandleDisconnectAsync(SenderDeviceId);
 
+            var saved = await checkpoints.LoadAsync(offer.TransferId);
+            Assert.NotNull(saved);
+            Assert.Empty(saved.ChunkSha256);
+            await File.AppendAllTextAsync(saved.TemporaryPath, "unacknowledged tail");
             var resumed = new IncomingFileTransferManager(storage, decision, checkpointStore: checkpoints);
             var resumeResponse = await resumed.HandleResumeRequestAsync(SenderDeviceId, new FileResumeRequestPayload
             {
@@ -355,6 +365,18 @@ public sealed class IncomingFileTransferManagerTests
             Assert.Equal(ProtocolMessageTypes.FileReceived, completed.Type);
             Assert.Equal(bytes, await File.ReadAllBytesAsync(Path.Combine(root, offer.FileName)));
             Assert.Null(await checkpoints.LoadAsync(offer.TransferId));
+            var restarted = new IncomingFileTransferManager(storage, decision, checkpointStore: checkpoints);
+            var acceptedAfterRestart = await restarted.HandleResumeRequestAsync(SenderDeviceId, new FileResumeRequestPayload
+            {
+                TransferId = offer.TransferId, FileName = offer.FileName, SizeBytes = offer.SizeBytes,
+                Sha256 = offer.Sha256, ChunkSize = offer.ChunkSize,
+            });
+            Assert.Equal(bytes.Length, ProtocolSerializer.DecodePayload<FileResumeAcceptedPayload>(acceptedAfterRestart.Payload).Offset);
+            var replay = new FileCompletePayload { TransferId = offer.TransferId, TotalChunks = 2, SizeBytes = bytes.Length };
+            Assert.Equal(ProtocolMessageTypes.FileReceived, (await restarted.HandleCompleteAsync(SenderDeviceId, replay)).Type);
+            Assert.Equal(ProtocolMessageTypes.FileError, (await restarted.HandleCompleteAsync("another-phone", replay)).Type);
+            Assert.Equal(ProtocolMessageTypes.FileError,
+                (await restarted.HandleCompleteAsync(SenderDeviceId, replay with { SizeBytes = 1 })).Type);
         }
         finally { Directory.Delete(root, true); }
     }

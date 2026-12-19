@@ -96,7 +96,7 @@ public sealed class MediaCatalogManager : IDisposable
         CancellationToken cancellationToken = default)
     {
         if (!ThumbnailsAvailable || !item.ThumbnailAvailable) return null;
-        var cacheKey = $"{item.ItemId}|{item.Revision}|{Math.Clamp(maxWidth, 32, 512)}|{Math.Clamp(maxHeight, 32, 512)}";
+        var cacheKey = $"{_transport.RemoteDeviceId}|{item.ItemId}|{item.Revision}|{Math.Clamp(maxWidth, 32, 512)}|{Math.Clamp(maxHeight, 32, 512)}";
         if (_thumbnailCache is not null)
         {
             var cached = await _thumbnailCache.GetAsync(cacheKey, cancellationToken).ConfigureAwait(false);
@@ -134,6 +134,8 @@ public sealed class MediaCatalogManager : IDisposable
                     Quality = 80,
                 }), linked.Token).ConfigureAwait(false);
             var result = await completion.Task.WaitAsync(TimeSpan.FromSeconds(20), linked.Token).ConfigureAwait(false);
+            if (result.ItemId != item.ItemId || result.Revision != item.Revision)
+                throw new InvalidDataException("Thumbnail does not match the requested item.");
             if (_thumbnailCache is not null)
             {
                 var bytes = Convert.FromBase64String(result.Data);
@@ -419,6 +421,11 @@ public sealed class CatalogDownloadAuthorizer : IFolderFileTransferAuthorizer
 
 public sealed class CompositeFileTransferAuthorizer(params IFolderFileTransferAuthorizer[] authorizers) : IFolderFileTransferAuthorizer
 {
+    public void Committed(IncomingFileTransfer transfer)
+    {
+        foreach (var authorizer in authorizers) authorizer.Committed(transfer);
+    }
+
     public IncomingFileTransferDecision? Authorize(FileOfferPayload offer)
     {
         foreach (var authorizer in authorizers)

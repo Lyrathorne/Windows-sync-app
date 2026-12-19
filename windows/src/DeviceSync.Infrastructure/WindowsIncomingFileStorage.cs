@@ -22,6 +22,7 @@ public sealed class WindowsIncomingFileStorage : IIncomingFileStorage
     public FileTransferReservation Reserve(string directoryPath, string safeFileName, string transferId, bool replaceExisting)
     {
         var directory = Path.GetFullPath(directoryPath);
+        FolderSyncPlanner.CheckPath(directory);
         Directory.CreateDirectory(directory);
         var destination = replaceExisting ? Path.Combine(directory, safeFileName) : UniqueDestination(directory, safeFileName);
         var temporaryPath = Path.Combine(directory, $".devicesync-{transferId}.part");
@@ -47,35 +48,59 @@ public sealed class WindowsIncomingFileStorage : IIncomingFileStorage
 
     public Stream OpenResume(string temporaryPath, long offset)
     {
+        FolderSyncPlanner.CheckPath(temporaryPath);
         var stream = new FileStream(temporaryPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None, 65_536, FileOptions.Asynchronous);
-        if (stream.Length != offset)
+        if (stream.Length < offset)
         {
             stream.Dispose();
             throw new IOException("Partial file length does not match the saved checkpoint.");
         }
-        stream.Position = offset;
+        // A crash can leave an unacknowledged tail beyond the last saved checkpoint.
+        try
+        {
+            if (stream.Length > offset) stream.SetLength(offset);
+            stream.Position = offset;
+        }
+        catch
+        {
+            stream.Dispose();
+            throw;
+        }
         return stream;
     }
 
     public Stream OpenReadPartial(string temporaryPath)
-        => new FileStream(temporaryPath, FileMode.Open, FileAccess.Read, FileShare.Read, 65_536, FileOptions.Asynchronous | FileOptions.SequentialScan);
+    {
+        FolderSyncPlanner.CheckPath(temporaryPath);
+        return new FileStream(temporaryPath, FileMode.Open, FileAccess.Read, FileShare.Read, 65_536, FileOptions.Asynchronous | FileOptions.SequentialScan);
+    }
 
-    public Task<string> CommitAsync(FileTransferReservation reservation, CancellationToken cancellationToken = default)
+    public async Task<string> CommitAsync(FileTransferReservation reservation, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        FolderSyncPlanner.CheckPath(reservation.TemporaryPath);
+        FolderSyncPlanner.CheckPath(reservation.DestinationPath);
         var destination = reservation.DestinationPath;
         if (File.Exists(destination) && !reservation.ReplaceExisting)
         {
             destination = UniqueDestination(Path.GetDirectoryName(destination)!, Path.GetFileName(destination));
         }
 
+        if (reservation.ReplaceExisting && reservation.OriginalHash is { } expected)
+        {
+            await using var old = new FileStream(destination, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+            var digest = await System.Security.Cryptography.SHA256.HashDataAsync(old, cancellationToken).ConfigureAwait(false);
+            if (SecurityEncoding.Base64UrlEncode(digest) != expected)
+                throw new IOException("Destination changed after folder approval.");
+        }
         File.Move(reservation.TemporaryPath, destination, overwrite: reservation.ReplaceExisting);
-        return Task.FromResult(destination);
+        return destination;
     }
 
     public Task DeleteIfExistsAsync(string path, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        FolderSyncPlanner.CheckPath(path);
         if (File.Exists(path))
         {
             File.Delete(path);

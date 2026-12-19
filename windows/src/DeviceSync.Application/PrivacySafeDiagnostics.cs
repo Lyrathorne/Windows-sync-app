@@ -65,6 +65,29 @@ public static class PrivacySafeDiagnostics
     private static readonly object Gate = new();
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
     private static string? _directory;
+    private static readonly System.Threading.Channels.Channel<DiagnosticRecord> Pending =
+        System.Threading.Channels.Channel.CreateBounded<DiagnosticRecord>(1024);
+    private static readonly Task Writer = Task.Run(WritePendingAsync);
+
+    public static void Enqueue(DiagnosticRecord record) => Pending.Writer.TryWrite(record);
+
+    public static Task StopAsync()
+    {
+        Pending.Writer.TryComplete();
+        return Writer;
+    }
+
+    private static async Task WritePendingAsync()
+    {
+        await foreach (var record in Pending.Reader.ReadAllAsync().ConfigureAwait(false))
+        {
+            try { Record(record); }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException)
+            {
+                System.Diagnostics.Debug.WriteLine(error.GetType().Name);
+            }
+        }
+    }
 
     public static void Initialize(string directory)
     {
@@ -94,7 +117,7 @@ public static class PrivacySafeDiagnostics
                 .Select(index => Path.Combine(_directory, $"events-{index}.jsonl"))
                 .Where(File.Exists)
                 .OrderByDescending(File.GetLastWriteTimeUtc)
-                .SelectMany(File.ReadLines)
+                .SelectMany(path => File.ReadLines(path).Reverse())
                 .Take(Math.Clamp(limit, 1, 1000))
                 .ToArray();
         }

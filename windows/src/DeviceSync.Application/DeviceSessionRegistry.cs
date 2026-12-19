@@ -50,7 +50,7 @@ public sealed class DeviceSessionRegistry
     {
         lock (_gate)
         {
-            if (_activeSession != session)
+            if (!ReferenceEquals(_activeSession, session))
             {
                 return false;
             }

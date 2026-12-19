@@ -106,3 +106,17 @@ checksum, permission and user-rejection failures are terminal. After five failed
 attempts the queue item becomes `Failed`. On startup, receiver deletes orphaned
 partial files and metadata older than seven days; completed destination files are
 never removed by cleanup.
+
+## Negotiated extension file-binary-window-v1
+
+When both authenticated peers support this extension and V2, a file.chunk
+frame may use the following layout. Both integers are big-endian uint32.
+
+1. 0x44000000 OR the UTF-8 header length (1 to 16384 bytes).
+2. The JSON file.chunk message with an empty data string.
+3. The raw chunk length (1 to 65536 bytes), followed by the raw bytes.
+
+The sender may have eight chunks awaiting acknowledgement. Validate each
+ACK in order against its chunk index and end offset. Wait for all ACKs
+before file.complete. Chunk and file integrity checks still apply.
+Without negotiation use the original JSON framing.

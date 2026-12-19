@@ -24,8 +24,13 @@ public interface IIncomingFileStorage
     Task DeleteIfExistsAsync(string path, CancellationToken cancellationToken = default);
 }
 
+public sealed record TransferReceipt(string SenderDeviceId, string FileName, int ChunkSize,
+    int TotalChunks, FileReceivedPayload Result, DateTimeOffset CompletedAt);
+
 public interface IIncomingTransferCheckpointStore
 {
+    Task SaveReceiptAsync(TransferReceipt receipt) => Task.CompletedTask;
+    Task<TransferReceipt?> FindReceiptAsync(string id, CancellationToken token) => Task.FromResult<TransferReceipt?>(null);
     Task SaveAsync(IncomingTransferCheckpoint checkpoint, CancellationToken cancellationToken = default);
     Task<IncomingTransferCheckpoint?> LoadAsync(string transferId, CancellationToken cancellationToken = default);
     Task DeleteAsync(string transferId, CancellationToken cancellationToken = default);
@@ -47,21 +52,26 @@ public sealed record IncomingTransferCheckpoint(
     string DestinationPath,
     DateTimeOffset StartedAtUtc,
     DateTimeOffset LastActivityAtUtc,
-    IReadOnlyList<string> ChunkSha256);
+    IReadOnlyList<string> ChunkSha256,
+    bool ReplaceExisting = false,
+    string? FolderSyncId = null,
+    string? RelativePath = null,
+    bool ConflictCopy = false, string? OriginalHash = null);
 
 public sealed record IncomingFileTransferDecision(
     bool Accepted,
     string? DestinationDirectory = null,
     string RejectionCode = "user_rejected",
     string? DestinationFileName = null,
-    bool ReplaceExisting = false);
+    bool ReplaceExisting = false, string? OriginalHash = null);
 
 public interface IFolderFileTransferAuthorizer
 {
     IncomingFileTransferDecision? Authorize(FileOfferPayload offer);
+    void Committed(IncomingFileTransfer transfer) { }
 }
 
-public sealed record FileTransferReservation(string TemporaryPath, string DestinationPath, bool ReplaceExisting = false);
+public sealed record FileTransferReservation(string TemporaryPath, string DestinationPath, bool ReplaceExisting = false, string? OriginalHash = null);
 
 public sealed record FileTransferResponse(string Type, JsonElement Payload);
 

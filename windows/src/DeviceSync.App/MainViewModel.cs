@@ -119,7 +119,7 @@ public sealed class MainViewModel : ObservableObject
         RevokeTrustedPhoneCommand = new AsyncRelayCommand<string>(RevokeTrustedPhoneAsync);
         SavePairingQrCommand = new AsyncRelayCommand(SavePairingQrAsync);
         SendFileCommand = new AsyncRelayCommand(SendFileAsync);
-        CancelOutgoingFileCommand = new AsyncRelayCommand(() => _outgoingFileTransferManager.CancelAsync());
+        CancelOutgoingFileCommand = new AsyncRelayCommand(() => _outgoingTransferQueue.CancelActiveAsync());
         SendClipboardCommand = new AsyncRelayCommand(SendClipboardAsync);
         ClearSharedTextHistoryCommand = new AsyncRelayCommand(() =>
         {
@@ -216,7 +216,7 @@ public sealed class MainViewModel : ObservableObject
             _folderSyncId = plan.SyncId;
             FolderConflicts.Clear();
             foreach (var conflict in plan.Operations.Where(operation => operation.Action == "conflict"))
-                FolderConflicts.Add(new FolderConflictChoice(conflict.RelativePath));
+                FolderConflicts.Add(new FolderConflictChoice(conflict.RelativePath, conflict.Reason, _folderSyncManager.IsInitiator(plan.SyncId)));
             FolderSyncStatus = $"Plan: {plan.Operations.Count(operation => operation.Action == "upload")} upload, " +
                 $"{plan.Operations.Count(operation => operation.Action == "download")} download, " +
                 $"{FolderConflicts.Count} conflicts. Choose every conflict and approve.";
@@ -1099,7 +1099,15 @@ public sealed record TrustedPhoneViewModel
 public sealed class FolderConflictChoice : ObservableObject
 {
     private string? _resolution;
-    public FolderConflictChoice(string relativePath) => RelativePath = relativePath;
+    public FolderConflictChoice(string relativePath, string? reason = null, bool initiator = true)
+    {
+        RelativePath = relativePath;
+        var deleted = (reason == "deleted_initiator") == initiator ? "Windows" : "Android";
+        Label = reason is "deleted_initiator" or "deleted_responder"
+            ? $"{relativePath} · Deleted on {deleted}. Choose {deleted} to archive the other copy, Both to restore."
+            : relativePath;
+    }
+    public string Label { get; }
     public string RelativePath { get; }
     public IReadOnlyList<string> Options { get; } =
         [FolderConflictResolutions.KeepWindows, FolderConflictResolutions.KeepAndroid, FolderConflictResolutions.KeepBoth];

@@ -46,3 +46,18 @@ produce identical plans on Android and Windows.
 ```
 
 `upload` and `download` are relative to the device that initiated the sync. The responder verifies the received plan by rebuilding it from the two manifests before presenting approval UI.
+
+## Negotiated extensions
+
+With folder-pages-v1, split large UTF-8 payloads into ordered pages under
+the original message type. Each page carries pageId (UUID), index (zero
+based), count (2 to 32) and data (Base64). Each decoded page is 512 KiB
+except the last, which may be shorter. Reassemble before parsing. Limit
+each message to 16 MiB and retain at most two incomplete messages.
+
+With folder-history-v1, use matching prior hashes for the same root pair
+to distinguish one-sided edits from conflicts. Divergent edits on both
+sides require a choice. For a one-sided deletion, offer restoration or
+archival of the surviving copy. After both approvals, archival renames
+the file in its own directory using the reserved .devicesync-trash-
+prefix. Exclude these archives from subsequent manifests.

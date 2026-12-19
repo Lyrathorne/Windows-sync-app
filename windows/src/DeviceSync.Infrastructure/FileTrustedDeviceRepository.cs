@@ -6,6 +6,8 @@ namespace DeviceSync.Infrastructure;
 public sealed class FileTrustedDeviceRepository : ITrustedDeviceRepository
 {
     private readonly string _path;
+    private List<TrustedDevice>? _cached;
+    private (DateTime Modified, long Length) _stamp;
     private readonly SemaphoreSlim _gate = new(1, 1);
 
     public FileTrustedDeviceRepository()
@@ -134,14 +136,18 @@ public sealed class FileTrustedDeviceRepository : ITrustedDeviceRepository
 
     private async Task<List<TrustedDevice>> ReadAllCoreAsync(CancellationToken cancellationToken)
     {
-        if (!File.Exists(_path))
+        var file = new FileInfo(_path);
+        if (!file.Exists)
         {
+            _cached = null;
             return [];
         }
-
+        var stamp = (file.LastWriteTimeUtc, file.Length);
+        if (_cached is not null && stamp == _stamp) return _cached;
         await using var stream = File.OpenRead(_path);
-        return await JsonSerializer.DeserializeAsync<List<TrustedDevice>>(stream, cancellationToken: cancellationToken).ConfigureAwait(false)
-            ?? [];
+        _cached = await JsonSerializer.DeserializeAsync<List<TrustedDevice>>(stream, cancellationToken: cancellationToken).ConfigureAwait(false) ?? [];
+        _stamp = stamp;
+        return _cached;
     }
 
     private async Task WriteAllCoreAsync(List<TrustedDevice> devices, CancellationToken cancellationToken)
@@ -158,5 +164,6 @@ public sealed class FileTrustedDeviceRepository : ITrustedDeviceRepository
             await JsonSerializer.SerializeAsync(stream, devices, cancellationToken: cancellationToken).ConfigureAwait(false);
         }
         File.Move(tempPath, _path, overwrite: true);
+        _cached = null;
     }
 }

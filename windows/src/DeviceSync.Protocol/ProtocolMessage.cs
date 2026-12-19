@@ -13,5 +13,7 @@ public sealed record ProtocolMessage
     public string? CorrelationId { get; init; }
     public string? OriginDeviceId { get; init; }
     public bool RequiresAcknowledgement { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore]
+    public byte[]? BinaryChunk { get; init; }
     public required JsonElement Payload { get; init; }
 }

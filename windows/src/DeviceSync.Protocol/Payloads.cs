@@ -287,6 +287,8 @@ public sealed record FolderManifestEntryPayload
 
 public sealed record FolderManifestPayload
 {
+    public string? PreviousPeerRoot { get; init; }
+    public Dictionary<string, string>? Previous { get; init; }
     public required string SyncId { get; init; }
     public required string RootId { get; init; }
     public required string GeneratedAtUtc { get; init; }

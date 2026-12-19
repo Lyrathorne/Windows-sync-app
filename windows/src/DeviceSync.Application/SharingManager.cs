@@ -14,6 +14,9 @@ public interface IFeatureMessageTransport
     event EventHandler<FeatureMessageEventArgs>? MessageReceived;
     event EventHandler? ConnectionChanged { add { } remove { } }
     Task SendAsync(string type, JsonElement payload, CancellationToken cancellationToken = default);
+    Task SendToAsync(string receiver, string type, JsonElement payload, CancellationToken cancellationToken)
+        => receiver == RemoteDeviceId ? SendAsync(type, payload, cancellationToken)
+            : throw new IOException("Recipient disconnected.");
 }
 
 public sealed class FeatureMessageEventArgs(string type, JsonElement payload) : EventArgs

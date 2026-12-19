@@ -26,7 +26,7 @@ public sealed class PrivacySafeLoggerProvider : ILoggerProvider
                 name = $"{category.Split('.').LastOrDefault() ?? "APPLICATION"}_{eventId.Id}";
             name = new string(name.ToUpperInvariant().Select(value => char.IsLetterOrDigit(value) ? value : '_').ToArray());
             if (name.Length < 3 || !char.IsLetter(name[0])) name = "APPLICATION_EVENT";
-            PrivacySafeDiagnostics.Record(new DiagnosticRecord(
+            PrivacySafeDiagnostics.Enqueue(new DiagnosticRecord(
                 DateTimeOffset.UtcNow,
                 Domain(category),
                 name[..Math.Min(name.Length, 64)],

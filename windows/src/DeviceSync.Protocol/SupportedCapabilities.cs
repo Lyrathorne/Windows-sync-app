@@ -3,6 +3,9 @@ namespace DeviceSync.Protocol;
 public static class SupportedCapabilities
 {
     public const string FileTransferV1 = "file-transfer-v1";
+    public const string FastFiles = "file-binary-window-v1";
+    public const string FolderPages = "folder-pages-v1";
+    public const string FolderHistory = "folder-history-v1";
     public const string FileTransferV2 = "file-transfer-v2";
     public const string ClipboardV1 = "clipboard-v1";
     public const string TextShareV1 = "text-share-v1";
@@ -23,7 +26,7 @@ public static class SupportedCapabilities
         "ack-v1",
         "reconnect-v1",
         FileTransferV1,
-        FileTransferV2,
+        FileTransferV2, FastFiles, FolderPages, FolderHistory,
         ClipboardV1,
         TextShareV1,
         NotificationsV1,

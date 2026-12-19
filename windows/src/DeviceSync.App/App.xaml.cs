@@ -237,7 +237,7 @@ public partial class App : System.Windows.Application
         _trayIcon.ContextMenuStrip.Items.Add(monitorMenu);
         _trayIcon.ContextMenuStrip.Items.Add(new System.Windows.Forms.ToolStripSeparator());
         _trayIcon.ContextMenuStrip.Items.Add(T("Loc.Tray.Diagnostics"), null, (_, _) => Dispatcher.Invoke(ShowDiagnosticsWindow));
-        _trayIcon.ContextMenuStrip.Items.Add(T("Loc.Tray.Exit"), null, (_, _) => Dispatcher.Invoke(() => { _exitRequested = true; Shutdown(); }));
+        _trayIcon.ContextMenuStrip.Items.Add(T("Loc.Tray.Exit"), null, async (_, _) => await ExitAsync());
         _trayIcon.DoubleClick += async (_, _) =>
             await Dispatcher.InvokeAsync(async () => await edgePanel.OpenAsync(activate: true));
         _trayIcon.BalloonTipClicked += async (_, _) =>
@@ -373,8 +373,9 @@ public partial class App : System.Windows.Application
         Shutdown();
     }
 
-    protected override async void OnExit(ExitEventArgs e)
+    private async Task ExitAsync()
     {
+        if (_exitRequested) return;
         SystemParameters.StaticPropertyChanged -= SystemParameters_StaticPropertyChanged;
         _exitRequested = true;
         _activationListenerCancellation?.Cancel();
@@ -404,9 +405,22 @@ public partial class App : System.Windows.Application
         }
         finally
         {
-            _host?.Dispose();
+            try
+            {
+                if (_host is IAsyncDisposable asyncHost) await asyncHost.DisposeAsync();
+                else _host?.Dispose();
+            }
+            catch (Exception error) { System.Diagnostics.Debug.WriteLine(error); }
             _host = null;
+            await PrivacySafeDiagnostics.StopAsync();
+            Shutdown();
+        }
+    }
 
+    protected override void OnExit(ExitEventArgs e)
+    {
+        try
+        {
             if (_ownsSingleInstanceMutex)
             {
                 _singleInstanceMutex?.ReleaseMutex();
@@ -416,7 +430,6 @@ public partial class App : System.Windows.Application
             _singleInstanceMutex?.Dispose();
             _singleInstanceMutex = null;
         }
-
-        base.OnExit(e);
+        finally { base.OnExit(e); }
     }
 }

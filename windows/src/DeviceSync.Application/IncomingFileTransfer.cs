@@ -23,6 +23,7 @@ public sealed class IncomingFileTransfer
     public required long SizeBytes { get; init; }
     public required string ExpectedSha256 { get; init; }
     public string? FolderSyncId { get; init; }
+    public bool ConflictCopy { get; init; }
     public string? RelativePath { get; init; }
     public long ReceivedBytes { get; internal set; }
     public int NextChunkIndex { get; internal set; }

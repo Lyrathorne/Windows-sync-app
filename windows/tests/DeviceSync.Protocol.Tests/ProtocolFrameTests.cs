@@ -8,6 +8,21 @@ namespace DeviceSync.Protocol.Tests;
 public sealed class ProtocolFrameTests
 {
     [Fact]
+    public async Task BinaryChunkAndFollowingJsonStayAligned()
+    {
+        var data = Enumerable.Range(0, 65536).Select(index => (byte)index).ToArray();
+        using var output = new MemoryStream();
+        var writer = new ProtocolFrameWriter(output);
+        var original = TestMessages.AndroidHello();
+        await writer.WriteAsync(original with { Type = ProtocolMessageTypes.FileChunk, BinaryChunk = data });
+        await writer.WriteAsync(original);
+        Assert.Equal(0x44, output.ToArray()[0]);
+        var reader = new ProtocolFrameReader(new ChunkedReadStream(output.ToArray(), 47));
+        Assert.Equal(data, (await reader.ReadAsync()).BinaryChunk);
+        Assert.Equal(original.Type, (await reader.ReadAsync()).Type);
+    }
+
+    [Fact]
     public async Task Writer_WritesBigEndianByteLength()
     {
         await using var stream = new MemoryStream();

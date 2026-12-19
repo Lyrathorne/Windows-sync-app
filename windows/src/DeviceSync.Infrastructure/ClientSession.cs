@@ -164,7 +164,11 @@ public sealed class ClientSession : IDeviceMessageWriter
             if (!_registry.TryReplaceOrAdd(_registeredSession, out var replaced))
                 throw new ProtocolException("A different Android device is already connected.");
             if (replaced is not null)
+            {
                 _logger.LogInformation("Replacing active session for {DeviceId}", replaced.DeviceId);
+                if (_incomingFileTransferManager is not null)
+                    await _incomingFileTransferManager.HandleDisconnectAsync(replaced.DeviceId).ConfigureAwait(false);
+            }
             if (_incomingFileTransferManager is not null)
             {
                 _incomingFileTransferManager.ResponseRequested += OnFileTransferResponseRequested;
@@ -331,6 +335,7 @@ public sealed class ClientSession : IDeviceMessageWriter
         while (!cancellationToken.IsCancellationRequested)
         {
             var message = await reader.ReadAsync(cancellationToken).ConfigureAwait(false);
+            if (!ReferenceEquals(_registry.ActiveSession, _registeredSession)) return;
             if (_deviceId is not null && message.SenderDeviceId != _deviceId)
             {
                 continue;
@@ -384,6 +389,10 @@ public sealed class ClientSession : IDeviceMessageWriter
                     }
                     break;
                 case ProtocolMessageTypes.FileChunk:
+                    if (message.BinaryChunk is not null &&
+                        (_registeredSession?.Capabilities.Contains(SupportedCapabilities.FastFiles) != true ||
+                         !_registeredSession.Capabilities.Contains(SupportedCapabilities.FileTransferV2)))
+                        throw new ProtocolException("Binary file transfer was not negotiated.");
                     if (_incomingFileTransferManager is not null)
                     {
                         await ProcessFileResponseAsync(
@@ -391,7 +400,7 @@ public sealed class ClientSession : IDeviceMessageWriter
                             _incomingFileTransferManager.HandleChunkAsync(
                                 message.SenderDeviceId,
                                 ProtocolSerializer.DecodePayload<FileChunkPayload>(message.Payload),
-                                cancellationToken),
+                                cancellationToken, message.BinaryChunk),
                             cancellationToken).ConfigureAwait(false);
                     }
                     break;
@@ -410,13 +419,18 @@ public sealed class ClientSession : IDeviceMessageWriter
                 case ProtocolMessageTypes.FileResumeRequest:
                     if (_incomingFileTransferManager is not null)
                     {
-                        await ProcessRequiredFileResponseAsync(
-                            message,
-                            _incomingFileTransferManager.HandleResumeRequestAsync(
-                                message.SenderDeviceId,
-                                ProtocolSerializer.DecodePayload<FileResumeRequestPayload>(message.Payload),
-                                cancellationToken),
-                            cancellationToken).ConfigureAwait(false);
+                        var request = ProtocolSerializer.DecodePayload<FileResumeRequestPayload>(message.Payload);
+                        var allowed = _registeredSession?.Capabilities.Contains(SupportedCapabilities.FileTransferV2) == true &&
+                            request.SizeBytes <= _transportProfile.MaximumFileBytes;
+                        var response = allowed
+                            ? _incomingFileTransferManager.HandleResumeRequestAsync(message.SenderDeviceId, request, cancellationToken)
+                            : Task.FromResult(new FileTransferResponse(ProtocolMessageTypes.FileReject,
+                                ProtocolSerializer.PayloadToJson(new FileRejectPayload
+                                {
+                                    TransferId = request.TransferId, Code = "resume_not_supported",
+                                    Message = "Resume is unavailable for this connection.",
+                                })));
+                        await ProcessRequiredFileResponseAsync(message, response, cancellationToken).ConfigureAwait(false);
                     }
                     break;
                 case ProtocolMessageTypes.FileCancel:
@@ -480,7 +494,9 @@ public sealed class ClientSession : IDeviceMessageWriter
     {
         await foreach (var message in _outgoing.Reader.ReadAllAsync(cancellationToken).ConfigureAwait(false))
         {
-            await writer.WriteAsync(message, cancellationToken).ConfigureAwait(false);
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            deadline.CancelAfter(TimeSpan.FromSeconds(30));
+            await writer.WriteAsync(message, deadline.Token).ConfigureAwait(false);
         }
     }
 
@@ -601,17 +617,15 @@ public sealed class ClientSession : IDeviceMessageWriter
         _featureMessageTransport?.Detach(this);
         _sessionCoordinator?.Release(this);
         await _closeTransport().ConfigureAwait(false);
-        if (_registeredSession is not null)
-        {
-            _registry.Remove(_registeredSession);
-        }
+        if (_registeredSession is null || !_registry.Remove(_registeredSession)) return;
 
         if (_incomingFileTransferManager is not null && _deviceId is not null)
         {
             await _incomingFileTransferManager.HandleDisconnectAsync(_deviceId).ConfigureAwait(false);
         }
 
-        SessionChanged?.Invoke(this, new DeviceSessionChangedEventArgs(null));
+        if (_registry.ActiveSession is null)
+            SessionChanged?.Invoke(this, new DeviceSessionChangedEventArgs(null));
     }
 
     private static async Task SuppressAsync(Task task)

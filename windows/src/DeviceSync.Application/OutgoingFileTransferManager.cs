@@ -4,8 +4,13 @@ using DeviceSync.Protocol;
 
 namespace DeviceSync.Application;
 
+public delegate Task TransferWriter(string type, JsonElement payload, CancellationToken token, byte[]? bytes = null);
+
 public interface IOutgoingFileTransferTransport
 {
+    event EventHandler? Connected { add { } remove { } }
+    bool SupportsFastFiles => false;
+    TransferWriter Bind(string receiver) => (type, payload, token, _) => SendAsync(type, payload, token);
     bool IsConnected { get; }
     string? RemoteDeviceId { get; }
     bool SupportsResumableTransfers { get; }
@@ -62,6 +67,9 @@ public sealed class OutgoingFileTransferManager
         _transport.Disconnected += OnDisconnected;
     }
 
+    internal IOutgoingFileTransferTransport Transport => _transport;
+    private TransferWriter? _send;
+    private System.Threading.Channels.Channel<FileChunkReceivedPayload>? _acks;
     public OutgoingFileTransfer? ActiveTransfer { get; private set; }
     public event EventHandler<OutgoingFileTransferChangedEventArgs>? Changed;
 
@@ -71,23 +79,30 @@ public sealed class OutgoingFileTransferManager
         CancellationToken cancellationToken = default,
         OutgoingTransferResumePoint? resumePoint = null,
         string? transferId = null,
-        FolderTransferMetadata? folder = null)
+        FolderTransferMetadata? folder = null,
+        string? receiverDeviceId = null,
+        Func<OutgoingFileTransfer, Task>? checkpoint = null,
+        string? expectedHash = null)
     {
         await _singleTransfer.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             if (!_transport.IsConnected || string.IsNullOrWhiteSpace(_transport.RemoteDeviceId))
                 throw new InvalidOperationException("An authenticated device connection is required.");
+            var receiver = receiverDeviceId ?? _transport.RemoteDeviceId!;
+            if (receiver != _transport.RemoteDeviceId) throw new IOException("Recipient disconnected.");
+            var send = _transport.Bind(receiver);
+            if (folder is not null) FolderSyncPlanner.CheckPath(filePath);
             var info = new FileInfo(filePath);
             if (!info.Exists) throw new FileNotFoundException("The selected file does not exist.", filePath);
             if (info.Length > MaxFileSizeBytes) throw new InvalidOperationException("The file exceeds the 100 MiB V1 limit.");
 
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            lock (_gate) _activeCts = linked;
+
             var transfer = new OutgoingFileTransfer
             {
                 TransferId = resumePoint?.TransferId ?? transferId ?? Guid.NewGuid().ToString(),
-                ReceiverDeviceId = _transport.RemoteDeviceId!,
+                ReceiverDeviceId = receiver,
                 FilePath = filePath,
                 FileName = info.Name,
                 MimeType = string.IsNullOrWhiteSpace(mimeType) ? "application/octet-stream" : mimeType,
@@ -97,17 +112,26 @@ public sealed class OutgoingFileTransferManager
             var useV2 = _transport.SupportsResumableTransfers;
             if (resumePoint is not null && !useV2)
                 throw new InvalidOperationException("The connected device does not support resumable transfers.");
-            Publish(transfer);
+            lock (_gate) { _activeCts = linked; _send = send; }
 
             try
             {
-                transfer.Sha256 = resumePoint?.Sha256 ?? await HashFileAsync(filePath, linked.Token).ConfigureAwait(false);
+                Publish(transfer);
+                await using var stream = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read,
+                    ChunkSizeBytes, FileOptions.Asynchronous | FileOptions.SequentialScan);
+                if (stream.Length != info.Length) throw new InvalidDataException("Source size changed.");
+                transfer.Sha256 = Base64UrlEncode(await SHA256.HashDataAsync(stream, linked.Token).ConfigureAwait(false));
+                stream.Position = 0;
+                if (expectedHash is not null && transfer.Sha256 != expectedHash)
+                    throw new InvalidDataException("Source changed since approval.");
+                if (resumePoint is not null && transfer.Sha256 != resumePoint.Sha256)
+                    throw new InvalidDataException("Source changed since the transfer started.");
                 transfer.State = OutgoingFileTransferState.WaitingForReceiver;
                 Publish(transfer);
                 var decisionTask = WaitForAsync(transfer.TransferId, linked.Token);
                 if (resumePoint is null)
                 {
-                    await _transport.SendAsync(ProtocolMessageTypes.FileOffer, ProtocolSerializer.PayloadToJson(new FileOfferPayload
+                    await send(ProtocolMessageTypes.FileOffer, ProtocolSerializer.PayloadToJson(new FileOfferPayload
                     {
                         TransferId = transfer.TransferId,
                         FileName = transfer.FileName,
@@ -122,7 +146,7 @@ public sealed class OutgoingFileTransferManager
                 }
                 else
                 {
-                    await _transport.SendAsync(ProtocolMessageTypes.FileResumeRequest, ProtocolSerializer.PayloadToJson(new FileResumeRequestPayload
+                    await send(ProtocolMessageTypes.FileResumeRequest, ProtocolSerializer.PayloadToJson(new FileResumeRequestPayload
                     {
                         TransferId = transfer.TransferId,
                         FileName = transfer.FileName,
@@ -151,7 +175,8 @@ public sealed class OutgoingFileTransferManager
                 {
                     EnsureType(decision, ProtocolMessageTypes.FileResumeAccepted);
                     var accepted = ProtocolSerializer.DecodePayload<FileResumeAcceptedPayload>(decision.Payload);
-                    if (accepted.Offset < 0 || accepted.Offset > resumePoint.AcknowledgedOffset || accepted.NextChunkIndex < 0)
+                    if (accepted.Offset < 0 || accepted.Offset > info.Length || accepted.NextChunkIndex != (accepted.Offset + ChunkSizeBytes - 1) / ChunkSizeBytes ||
+                        (accepted.Offset != info.Length && accepted.Offset % ChunkSizeBytes != 0))
                         throw new InvalidDataException("Receiver returned an invalid resume point.");
                     transfer.SentBytes = accepted.Offset;
                     transfer.NextChunkIndex = accepted.NextChunkIndex;
@@ -160,37 +185,64 @@ public sealed class OutgoingFileTransferManager
                 transfer.State = OutgoingFileTransferState.Sending;
                 var buffer = new byte[ChunkSizeBytes];
                 var stopwatch = System.Diagnostics.Stopwatch.StartNew();
-                await using var stream = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read, ChunkSizeBytes, true);
+                if (folder is not null) FolderSyncPlanner.CheckPath(filePath);
                 if (transfer.SentBytes > 0) stream.Position = transfer.SentBytes;
+                var lastProgress = TimeSpan.Zero;
+                var fast = useV2 && _transport.SupportsFastFiles;
+                var window = fast ? 8 : 1;
+                var outstanding = new Queue<(int Index, long Offset)>();
+                var acks = System.Threading.Channels.Channel.CreateBounded<FileChunkReceivedPayload>(window);
+                if (useV2) lock (_gate) _acks = acks;
+                async Task ConfirmAsync()
+                {
+                    var expected = outstanding.Dequeue();
+                    var ack = await acks.Reader.ReadAsync(linked.Token).AsTask().WaitAsync(ResponseTimeout, linked.Token).ConfigureAwait(false);
+                    if (ack.NextChunkIndex != expected.Index || ack.Offset != expected.Offset)
+                        throw new InvalidDataException("Unexpected file acknowledgement.");
+                    transfer.SentBytes = ack.Offset;
+                    transfer.NextChunkIndex = ack.NextChunkIndex;
+                    if (checkpoint is not null && (ack.NextChunkIndex % 32 == 0 || ack.Offset == transfer.SizeBytes))
+                        await checkpoint(transfer).ConfigureAwait(false);
+                }
+                var offset = transfer.SentBytes;
+                var index = transfer.NextChunkIndex;
+                if (useV2 && checkpoint is not null) await checkpoint(transfer).ConfigureAwait(false);
                 while (true)
                 {
-                    var read = await stream.ReadAsync(buffer, linked.Token).ConfigureAwait(false);
+                    var read = await stream.ReadAtLeastAsync(buffer, ChunkSizeBytes, false, linked.Token).ConfigureAwait(false);
                     if (read == 0) break;
-                    var acknowledgementTask = useV2 ? WaitForAsync(transfer.TransferId, linked.Token) : null;
-                    await _transport.SendAsync(ProtocolMessageTypes.FileChunk, ProtocolSerializer.PayloadToJson(new FileChunkPayload
+                    var raw = fast ? buffer.AsSpan(0, read).ToArray() : null;
+                    await send(ProtocolMessageTypes.FileChunk, ProtocolSerializer.PayloadToJson(new FileChunkPayload
                     {
                         TransferId = transfer.TransferId,
-                        Index = transfer.NextChunkIndex,
-                        Offset = transfer.SentBytes,
-                        Data = Convert.ToBase64String(buffer, 0, read),
+                        Index = index,
+                        Offset = offset,
+                        Data = fast ? string.Empty : Convert.ToBase64String(buffer, 0, read),
                         ChunkSha256 = useV2 ? Base64UrlEncode(SHA256.HashData(buffer.AsSpan(0, read))) : null,
-                    }), linked.Token).ConfigureAwait(false);
-                    transfer.SentBytes += read;
-                    transfer.NextChunkIndex++;
-                    if (acknowledgementTask is not null)
+                    }), linked.Token, raw).ConfigureAwait(false);
+                    offset += read;
+                    index++;
+                    if (useV2)
                     {
-                        var acknowledgement = await acknowledgementTask.ConfigureAwait(false);
-                        EnsureType(acknowledgement, ProtocolMessageTypes.FileChunkReceived);
-                        var receivedChunk = ProtocolSerializer.DecodePayload<FileChunkReceivedPayload>(acknowledgement.Payload);
-                        if (receivedChunk.NextChunkIndex != transfer.NextChunkIndex || receivedChunk.Offset != transfer.SentBytes)
-                            throw new InvalidDataException("Receiver acknowledged an unexpected resume point.");
+                        outstanding.Enqueue((index, offset));
+                        if (outstanding.Count >= window) await ConfirmAsync().ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        transfer.SentBytes = offset;
+                        transfer.NextChunkIndex = index;
                     }
                     transfer.LastActivityAtUtc = DateTimeOffset.UtcNow;
-                    Publish(transfer, stopwatch.Elapsed.TotalSeconds <= 0 ? 0 : (long)(transfer.SentBytes / stopwatch.Elapsed.TotalSeconds));
+                    if (stopwatch.Elapsed - lastProgress >= TimeSpan.FromMilliseconds(100))
+                    {
+                        lastProgress = stopwatch.Elapsed;
+                        Publish(transfer, (long)(transfer.SentBytes / lastProgress.TotalSeconds));
+                    }
                 }
 
+                while (outstanding.Count > 0) await ConfirmAsync().ConfigureAwait(false);
                 var confirmationTask = WaitForAsync(transfer.TransferId, linked.Token);
-                await _transport.SendAsync(ProtocolMessageTypes.FileComplete, ProtocolSerializer.PayloadToJson(new FileCompletePayload
+                await send(ProtocolMessageTypes.FileComplete, ProtocolSerializer.PayloadToJson(new FileCompletePayload
                 {
                     TransferId = transfer.TransferId,
                     TotalChunks = transfer.NextChunkIndex,
@@ -211,6 +263,8 @@ public sealed class OutgoingFileTransferManager
             {
                 transfer.State = OutgoingFileTransferState.Cancelled;
                 Publish(transfer);
+                if (transfer.Error is ProtocolMessageTypes.FileCancel or ProtocolMessageTypes.FileError)
+                    throw new InvalidDataException("Receiver stopped the transfer.");
                 throw;
             }
             catch (Exception error)
@@ -222,7 +276,7 @@ public sealed class OutgoingFileTransferManager
             }
             finally
             {
-                lock (_gate) _activeCts = null;
+                lock (_gate) { _activeCts = null; _send = null; _acks = null; }
             }
         }
         finally
@@ -236,12 +290,14 @@ public sealed class OutgoingFileTransferManager
         var transfer = ActiveTransfer;
         if (transfer is null || transfer.State is OutgoingFileTransferState.Completed or OutgoingFileTransferState.Cancelled or OutgoingFileTransferState.Failed)
             return;
-        await _transport.SendAsync(ProtocolMessageTypes.FileCancel, ProtocolSerializer.PayloadToJson(new FileCancelPayload
+        var send = _send;
+        if (send is null) return;
+        await send(ProtocolMessageTypes.FileCancel, ProtocolSerializer.PayloadToJson(new FileCancelPayload
         {
             TransferId = transfer.TransferId,
             Reason = reason,
         }), cancellationToken).ConfigureAwait(false);
-        lock (_gate) _activeCts?.Cancel();
+        lock (_gate) if (ReferenceEquals(transfer, ActiveTransfer)) _activeCts?.Cancel();
     }
 
     private async Task<OutgoingFileTransferMessageEventArgs> WaitForAsync(string transferId, CancellationToken cancellationToken)
@@ -268,9 +324,20 @@ public sealed class OutgoingFileTransferManager
             _ => null,
         };
         if (transferId != transfer.TransferId) return;
+        if (args.Type == ProtocolMessageTypes.FileChunkReceived)
+        {
+            var ack = ProtocolSerializer.DecodePayload<FileChunkReceivedPayload>(args.Payload);
+            lock (_gate) if (_acks?.Writer.TryWrite(ack) == false) _activeCts?.Cancel();
+            return;
+        }
         if (args.Type is ProtocolMessageTypes.FileCancel or ProtocolMessageTypes.FileError)
         {
-            lock (_gate) _activeCts?.Cancel();
+            lock (_gate)
+            {
+                if (!ReferenceEquals(transfer, ActiveTransfer)) return;
+                transfer.Error = args.Type;
+                _activeCts?.Cancel();
+            }
         }
         lock (_gate) _response?.TrySetResult(args);
     }
@@ -283,13 +350,6 @@ public sealed class OutgoingFileTransferManager
     private static void EnsureType(OutgoingFileTransferMessageEventArgs message, string expected)
     {
         if (message.Type != expected) throw new InvalidDataException($"Expected {expected}, received {message.Type}.");
-    }
-
-    private static async Task<string> HashFileAsync(string path, CancellationToken cancellationToken)
-    {
-        await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, ChunkSizeBytes, true);
-        var hash = await SHA256.HashDataAsync(stream, cancellationToken).ConfigureAwait(false);
-        return Base64UrlEncode(hash);
     }
 
     private static string Base64UrlEncode(ReadOnlySpan<byte> value)

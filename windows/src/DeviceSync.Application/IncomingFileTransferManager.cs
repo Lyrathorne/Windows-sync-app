@@ -23,7 +23,7 @@ public sealed class IncomingFileTransferManager
     private readonly IIncomingFileTransferGuard? _transferGuard;
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly HashSet<string> _seenTransferIds = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, FileTransferResponse> _completedResponses = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, TransferReceipt> _completedResponses = new(StringComparer.Ordinal);
     private TransferContext? _context;
 
     public IncomingFileTransferManager(
@@ -76,7 +76,9 @@ public sealed class IncomingFileTransferManager
             {
                 return Reject(offer.TransferId, "TRUST_REQUIRED", "The sender is no longer trusted.");
             }
-            if (!_seenTransferIds.Add(offer.TransferId))
+            if (_seenTransferIds.Count >= 4096) _seenTransferIds.Remove(_seenTransferIds.First());
+            if (await FindReceiptAsync(offer.TransferId, cancellationToken).ConfigureAwait(false) is not null ||
+                !_seenTransferIds.Add(offer.TransferId))
             {
                 return Reject(offer.TransferId, "duplicate_transfer_id", "Transfer ID was already used in this process.");
             }
@@ -93,6 +95,7 @@ public sealed class IncomingFileTransferManager
                 ExpectedSha256 = offer.Sha256,
                 FolderSyncId = offer.FolderSyncId,
                 RelativePath = offer.RelativePath,
+                ConflictCopy = offer.ConflictCopy,
                 StartedAtUtc = now,
                 LastActivityAtUtc = now,
                 State = IncomingFileTransferState.WaitingForUser,
@@ -116,6 +119,10 @@ public sealed class IncomingFileTransferManager
         {
             decision = _folderAuthorizer?.Authorize(offer)
                 ?? await _decisionService.DecideAsync(context.Transfer, linkedCts.Token).ConfigureAwait(false);
+        }
+        catch (Exception error) when (error is InvalidDataException or IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            decision = new IncomingFileTransferDecision(false, RejectionCode: "invalid_destination");
         }
         catch (OperationCanceledException) when (context.Lifetime.IsCancellationRequested)
         {
@@ -156,7 +163,7 @@ public sealed class IncomingFileTransferManager
             var destinationFileName = string.IsNullOrWhiteSpace(decision.DestinationFileName)
                 ? context.Transfer.SafeFileName
                 : Path.GetFileName(decision.DestinationFileName);
-            var reservation = _storage.Reserve(directory!, destinationFileName!, context.Transfer.TransferId, decision.ReplaceExisting);
+            var reservation = _storage.Reserve(directory!, destinationFileName!, context.Transfer.TransferId, decision.ReplaceExisting) with { OriginalHash = decision.OriginalHash };
             context.Reservation = reservation;
             context.Stream = _storage.OpenWrite(reservation.TemporaryPath);
             context.Hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
@@ -168,7 +175,7 @@ public sealed class IncomingFileTransferManager
             PublishChanged(context.Transfer);
             return Response(ProtocolMessageTypes.FileAccept, new FileAcceptPayload { TransferId = context.Transfer.TransferId });
         }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException)
         {
             await FailLockedAsync(context, "io_error", error.Message).ConfigureAwait(false);
             return Error(context.Transfer.TransferId, "io_error", "Unable to create the destination file.");
@@ -182,7 +189,7 @@ public sealed class IncomingFileTransferManager
     public async Task<FileTransferResponse?> HandleChunkAsync(
         string senderDeviceId,
         FileChunkPayload chunk,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default, byte[]? binaryChunk = null)
     {
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
@@ -223,7 +230,7 @@ public sealed class IncomingFileTransferManager
             byte[] bytes;
             try
             {
-                bytes = Convert.FromBase64String(chunk.Data);
+                bytes = binaryChunk ?? Convert.FromBase64String(chunk.Data);
             }
             catch (FormatException)
             {
@@ -262,12 +269,19 @@ public sealed class IncomingFileTransferManager
             context.Transfer.NextChunkIndex++;
             context.Transfer.State = IncomingFileTransferState.Receiving;
             context.Transfer.LastActivityAtUtc = _timeProvider.GetUtcNow();
-            await context.Stream.FlushAsync(cancellationToken).ConfigureAwait(false);
-            await SaveCheckpointLockedAsync(context, cancellationToken).ConfigureAwait(false);
-            PublishProgress(context.Transfer);
+            if (context.Resumable)
+            {
+                await context.Stream.FlushAsync(cancellationToken).ConfigureAwait(false);
+                await SaveCheckpointLockedAsync(context, cancellationToken).ConfigureAwait(false);
+            }
+            if (newTotal == context.Transfer.SizeBytes || context.Transfer.LastActivityAtUtc - context.LastProgress >= TimeSpan.FromMilliseconds(100))
+            {
+                context.LastProgress = context.Transfer.LastActivityAtUtc;
+                PublishProgress(context.Transfer);
+            }
             return context.Resumable ? ChunkAcknowledgement(context) : null;
         }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException)
         {
             if (_context is not null)
             {
@@ -290,8 +304,14 @@ public sealed class IncomingFileTransferManager
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            if (_completedResponses.TryGetValue(complete.TransferId, out var completedResponse))
-                return completedResponse;
+            var receipt = await FindReceiptAsync(complete.TransferId, cancellationToken).ConfigureAwait(false);
+            if (receipt is not null)
+            {
+                if (receipt.SenderDeviceId != senderDeviceId || receipt.TotalChunks != complete.TotalChunks ||
+                    receipt.Result.SizeBytes != complete.SizeBytes)
+                    return Error(complete.TransferId, "resume_conflict", "Completion metadata mismatch.");
+                return Response(ProtocolMessageTypes.FileReceived, receipt.Result);
+            }
             var context = FindActive(senderDeviceId, complete.TransferId);
             if (context is null || context.Stream is null || context.Hash is null || context.Reservation is null)
             {
@@ -339,21 +359,35 @@ public sealed class IncomingFileTransferManager
             context.Transfer.DestinationPath = finalPath;
             context.Transfer.TemporaryPath = null;
             context.Transfer.State = IncomingFileTransferState.Completed;
+            _folderAuthorizer?.Committed(context.Transfer);
             context.Transfer.LastActivityAtUtc = _timeProvider.GetUtcNow();
-            PublishChanged(context.Transfer);
-            if (_checkpointStore is not null)
-                await _checkpointStore.DeleteAsync(context.Transfer.TransferId, cancellationToken).ConfigureAwait(false);
-            var response = Response(ProtocolMessageTypes.FileReceived, new FileReceivedPayload
+            var result = new FileReceivedPayload
             {
                 TransferId = context.Transfer.TransferId,
                 SizeBytes = context.Transfer.SizeBytes,
                 Sha256 = actualHash,
                 SavedFileName = Path.GetFileName(finalPath),
-            });
-            _completedResponses[context.Transfer.TransferId] = response;
-            return response;
+            };
+            receipt = new TransferReceipt(senderDeviceId, context.Transfer.FileName, context.ChunkSize,
+                complete.TotalChunks, result, context.Transfer.LastActivityAtUtc);
+            if (_completedResponses.Count >= 256) _completedResponses.Remove(_completedResponses.Keys.First());
+            _completedResponses[complete.TransferId] = receipt;
+            if (context.Resumable && _checkpointStore is not null)
+            {
+                try
+                {
+                    await _checkpointStore.SaveReceiptAsync(receipt).ConfigureAwait(false);
+                    await _checkpointStore.DeleteAsync(complete.TransferId, CancellationToken.None).ConfigureAwait(false);
+                }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                {
+                    System.Diagnostics.Trace.TraceWarning("Could not persist file receipt: {0}", error.GetType().Name);
+                }
+            }
+            PublishChanged(context.Transfer);
+            return Response(ProtocolMessageTypes.FileReceived, result);
         }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException)
         {
             if (_context is not null)
             {
@@ -433,21 +467,54 @@ public sealed class IncomingFileTransferManager
         }
     }
 
+    private async Task<TransferReceipt?> FindReceiptAsync(string id, CancellationToken token)
+    {
+        if (!Guid.TryParseExact(id, "D", out _)) return null;
+        if (!_completedResponses.TryGetValue(id, out var receipt) && _checkpointStore is not null)
+        {
+            try { receipt = await _checkpointStore.FindReceiptAsync(id, token).ConfigureAwait(false); }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
+            {
+                return null;
+            }
+        }
+        return receipt?.CompletedAt >= _timeProvider.GetUtcNow().AddDays(-7) ? receipt : null;
+    }
+
     public async Task<FileTransferResponse> HandleResumeRequestAsync(
         string senderDeviceId,
         FileResumeRequestPayload request,
         CancellationToken cancellationToken = default)
     {
+        if (!Guid.TryParseExact(request.TransferId, "D", out _))
+            return Reject(request.TransferId, "invalid_transfer_id", "Invalid transfer ID.");
         if (_checkpointStore is null)
             return Reject(request.TransferId, "resume_not_supported", "Persistent resume is unavailable.");
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            if (_context is { } active && !IsTerminal(active.Transfer.State))
+                return Reject(request.TransferId, "busy", "Another file transfer is active.");
+            if (_transferGuard is not null && !await _transferGuard.IsTransferAllowedAsync(senderDeviceId, cancellationToken).ConfigureAwait(false))
+                return Reject(request.TransferId, "TRUST_REVOKED", "Transfer is not allowed.");
+            var receipt = await FindReceiptAsync(request.TransferId, cancellationToken).ConfigureAwait(false);
+            if (receipt is not null)
+            {
+                if (receipt.SenderDeviceId != senderDeviceId || receipt.FileName != request.FileName ||
+                    receipt.Result.Sha256 != request.Sha256 || receipt.Result.SizeBytes != request.SizeBytes ||
+                    receipt.ChunkSize != request.ChunkSize)
+                    return Reject(request.TransferId, "resume_conflict", "Resume metadata mismatch.");
+                return Response(ProtocolMessageTypes.FileResumeAccepted, new FileResumeAcceptedPayload
+                {
+                    TransferId = request.TransferId, Offset = receipt.Result.SizeBytes, NextChunkIndex = receipt.TotalChunks,
+                });
+            }
             var checkpoint = await _checkpointStore.LoadAsync(request.TransferId, cancellationToken).ConfigureAwait(false);
             if (checkpoint is null) return Reject(request.TransferId, "resume_not_found", "No partial transfer exists.");
             if (checkpoint.SenderDeviceId != senderDeviceId || checkpoint.FileName != request.FileName ||
                 checkpoint.SizeBytes != request.SizeBytes || checkpoint.ExpectedSha256 != request.Sha256 ||
-                checkpoint.ChunkSize != request.ChunkSize)
+                checkpoint.ChunkSize != request.ChunkSize || checkpoint.FolderSyncId != request.FolderSyncId ||
+                checkpoint.RelativePath != request.RelativePath || checkpoint.ConflictCopy != request.ConflictCopy)
                 return Reject(request.TransferId, "resume_conflict", "Resume metadata does not match the original offer.");
 
             var transfer = new IncomingFileTransfer
@@ -455,6 +522,9 @@ public sealed class IncomingFileTransferManager
                 TransferId = checkpoint.TransferId,
                 SenderDeviceId = checkpoint.SenderDeviceId,
                 FileName = checkpoint.FileName,
+                FolderSyncId = checkpoint.FolderSyncId,
+                RelativePath = checkpoint.RelativePath,
+                ConflictCopy = checkpoint.ConflictCopy,
                 SafeFileName = checkpoint.SafeFileName,
                 MimeType = checkpoint.MimeType,
                 SizeBytes = checkpoint.SizeBytes,
@@ -469,16 +539,22 @@ public sealed class IncomingFileTransferManager
             };
             var context = new TransferContext(transfer, checkpoint.ChunkSize, true)
             {
-                Reservation = new FileTransferReservation(checkpoint.TemporaryPath, checkpoint.DestinationPath),
+                Reservation = new FileTransferReservation(checkpoint.TemporaryPath, checkpoint.DestinationPath, checkpoint.ReplaceExisting, checkpoint.OriginalHash),
                 Hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256),
             };
-            context.ChunkHashes.AddRange(checkpoint.ChunkSha256);
+
             await using (var partial = _storage.OpenReadPartial(checkpoint.TemporaryPath))
             {
                 var buffer = new byte[RequiredChunkSize];
-                int read;
-                while ((read = await partial.ReadAsync(buffer, cancellationToken).ConfigureAwait(false)) > 0)
-                    context.Hash.AppendData(buffer, 0, read);
+                long remaining = checkpoint.ReceivedBytes;
+                while (remaining > 0)
+                {
+                    var count = (int)Math.Min(remaining, buffer.Length);
+                    await partial.ReadExactlyAsync(buffer.AsMemory(0, count), cancellationToken).ConfigureAwait(false);
+                    context.Hash.AppendData(buffer, 0, count);
+                    context.ChunkHashes.Add(Base64UrlEncode(SHA256.HashData(buffer.AsSpan(0, count))));
+                    remaining -= count;
+                }
             }
             context.Stream = _storage.OpenResume(checkpoint.TemporaryPath, checkpoint.ReceivedBytes);
             _context = context;
@@ -491,7 +567,7 @@ public sealed class IncomingFileTransferManager
                 Offset = transfer.ReceivedBytes,
             });
         }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException)
         {
             return Error(request.TransferId, "resume_io_error", error.Message);
         }
@@ -709,7 +785,8 @@ public sealed class IncomingFileTransferManager
             context.Reservation.DestinationPath,
             context.Transfer.StartedAtUtc,
             context.Transfer.LastActivityAtUtc,
-            context.ChunkHashes.ToArray()), cancellationToken);
+            [], context.Reservation.ReplaceExisting, context.Transfer.FolderSyncId,
+            context.Transfer.RelativePath, context.Transfer.ConflictCopy, context.Reservation.OriginalHash), cancellationToken);
     }
 
     private sealed class TransferContext
@@ -722,6 +799,7 @@ public sealed class IncomingFileTransferManager
         }
 
         public IncomingFileTransfer Transfer { get; }
+        public DateTimeOffset LastProgress { get; set; }
         public int ChunkSize { get; }
         public bool Resumable { get; }
         public List<string> ChunkHashes { get; } = [];

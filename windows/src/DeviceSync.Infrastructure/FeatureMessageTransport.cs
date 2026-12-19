@@ -61,11 +61,20 @@ public sealed class FeatureMessageTransport : IFeatureMessageTransport
         MessageReceived?.Invoke(this, new(type, payload));
     }
     public Task SendAsync(string type, JsonElement payload, CancellationToken cancellationToken = default)
+        => SendToAsync(RemoteDeviceId ?? throw new IOException("Disconnected."), type, payload, cancellationToken);
+
+    public Task SendToAsync(string receiver, string type, JsonElement payload, CancellationToken cancellationToken)
     {
         IDeviceMessageWriter writer;
         string local;
         string remote;
-        lock (_gate) { writer = _writer ?? throw new InvalidOperationException("No authenticated device is connected."); local = LocalDeviceId!; remote = _remoteDeviceId!; }
+        lock (_gate)
+        {
+            if (_writer is null || receiver != _remoteDeviceId) throw new IOException("Recipient disconnected.");
+            writer = _writer;
+            local = LocalDeviceId!;
+            remote = receiver;
+        }
         _logger.LogInformation("FEATURE_MESSAGE_QUEUED type={MessageType} remoteDeviceId={RemoteDeviceId}", type, remote);
         return writer.EnqueueAsync(new ProtocolMessage
         {

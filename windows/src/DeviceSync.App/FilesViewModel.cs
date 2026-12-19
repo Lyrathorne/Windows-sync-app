@@ -11,6 +11,7 @@ namespace DeviceSync.App;
 public sealed class FilesViewModel : ObservableObject, IDisposable
 {
     private const int MaximumVisibleItems = 1_000;
+    private readonly Queue<MediaCatalogItemViewModel> _decodedThumbnails = new();
     private readonly MediaCatalogManager _catalog;
     private readonly IncomingFileTransferManager _incoming;
     private readonly SemaphoreSlim _thumbnailSlots = new(4, 4);
@@ -81,6 +82,7 @@ public sealed class FilesViewModel : ObservableObject, IDisposable
         {
             if (!_catalog.IsAvailable)
             {
+                _decodedThumbnails.Clear();
                 Items.Clear();
                 HasMore = false;
                 Status = _catalog.IsAvailable ? "Loading…" : "The connected phone does not provide file browsing.";
@@ -90,6 +92,7 @@ public sealed class FilesViewModel : ObservableObject, IDisposable
             var page = await _catalog.StartQueryAsync(BuildQuery(), _viewLifetime.Token);
             await System.Windows.Application.Current.Dispatcher.InvokeAsync(() =>
             {
+                _decodedThumbnails.Clear();
                 Items.Clear();
                 AddPage(page);
             });
@@ -121,29 +124,37 @@ public sealed class FilesViewModel : ObservableObject, IDisposable
     {
         if (item.Thumbnail is not null || item.IsThumbnailLoading || !item.Item.ThumbnailAvailable) return;
         item.IsThumbnailLoading = true;
-        await _thumbnailSlots.WaitAsync(_viewLifetime.Token);
+        var token = _viewLifetime.Token;
+        var acquired = false;
         try
         {
+            await _thumbnailSlots.WaitAsync(token);
+            acquired = true;
             var response = await _catalog.GetThumbnailAsync(item.Item, IsGridMode ? 320 : 96, IsGridMode ? 240 : 96,
-                _viewLifetime.Token);
+                token);
             if (response is null) return;
             var data = Convert.FromBase64String(response.Data);
             if (data.LongLength != response.SizeBytes || data.Length > 256 * 1024) return;
             var image = new BitmapImage();
             using var stream = new MemoryStream(data);
             image.BeginInit();
+            image.DecodePixelWidth = IsGridMode ? 320 : 96;
             image.CacheOption = BitmapCacheOption.OnLoad;
             image.StreamSource = stream;
             image.EndInit();
             image.Freeze();
-            await System.Windows.Application.Current.Dispatcher.InvokeAsync(() => item.Thumbnail = image);
+            token.ThrowIfCancellationRequested();
+            item.Thumbnail = image;
+            _decodedThumbnails.Enqueue(item);
+            while (_decodedThumbnails.Count > 128)
+                _decodedThumbnails.Dequeue().Thumbnail = null;
         }
         catch (OperationCanceledException) { }
         catch { item.ThumbnailFailed = true; }
         finally
         {
             item.IsThumbnailLoading = false;
-            _thumbnailSlots.Release();
+            if (acquired) _thumbnailSlots.Release();
         }
     }
 
@@ -281,6 +292,7 @@ public sealed class FilesViewModel : ObservableObject, IDisposable
             if (_catalog.IsAvailable) await RefreshAsync();
             else
             {
+                _decodedThumbnails.Clear();
                 Items.Clear();
                 HasMore = false;
                 Status = "Phone files are offline.";
@@ -302,6 +314,7 @@ public sealed class FilesViewModel : ObservableObject, IDisposable
         {
             if (permission.State is "denied" or "revoked")
             {
+                _decodedThumbnails.Clear();
                 Items.Clear();
                 Status = "Allow file access in DeviceSync on the phone.";
             }
